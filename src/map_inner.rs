@@ -49,6 +49,7 @@ impl SlotState {
     }
 
     /// `from_u8` converts a `u8` to `SlotState`.
+    #[inline]
     fn from_u8(state: u8) -> Self {
         match state {
             0 => Self::NullOrKey,
@@ -122,13 +123,90 @@ enum RelocateResult {
     Resized,
 }
 
+/// `TableIndexReducer` computes the exact remainder `hash % divisor` for a
+/// runtime-invariant `single_table_capacity` without hardware integer division.
+#[derive(Clone, Copy, Debug)]
+enum TableIndexReducer {
+    /// Power-of-two capacity (`divisor = 2^k`): `hash & (divisor - 1)`.
+    Pow2Mask(usize),
+    /// Non-power-of-two capacity (`divisor >= 3`): exact Granlund-Montgomery
+    /// multiply-shift remainder over 64-bit hashes.
+    ///
+    /// For `2^shift < d < 2^(shift + 1)` (`1 <= shift <= 63`):
+    /// - `magic = floor(2^64 * (2^(shift + 1) - d) / d) + 1 < 2^64`
+    /// - `t = floor((h * magic) / 2^64) <= h`
+    /// - `q = (t + ((h - t) >> 1)) >> shift == h / d`
+    /// - `h - q * d == h % d` for all `h: u64`.
+    FastMod {
+        /// Original single-table capacity (`>= 3`).
+        divisor: u64,
+        /// Precomputed reciprocal multiplier.
+        magic: u64,
+        /// Right shift `ceil(log2(divisor)) - 1`.
+        shift: u32,
+    },
+}
+
+impl TableIndexReducer {
+    /// Precomputes exact remainder constants for `divisor`.
+    fn new(divisor: usize) -> Self {
+        if divisor <= 1 {
+            Self::Pow2Mask(0)
+        } else if divisor.is_power_of_two() {
+            Self::Pow2Mask(divisor.overflow_sub(1))
+        } else {
+            let d = divisor.cast::<u64>();
+            // 2^(l - 1) < d < 2^l, so 2 <= l <= 64 and 1 <= shift <= 63.
+            let l = 64_u32.overflow_sub(d.overflow_sub(1).leading_zeros());
+            let shift = l.overflow_sub(1);
+            let two_l = 1_u128.overflowing_shl(l).0;
+            let d128 = u128::from(d);
+            let numer = (1_u128.overflowing_shl(64).0).overflow_mul(two_l.overflow_sub(d128));
+            #[allow(clippy::as_conversions)]
+            let magic = numer.overflow_div(d128).overflow_add(1) as u64;
+            Self::FastMod {
+                divisor: d,
+                magic,
+                shift,
+            }
+        }
+    }
+
+    /// Computes exact `hash_value % divisor`.
+    #[inline]
+    fn reduce(self, hash_value: u64) -> usize {
+        match self {
+            Self::Pow2Mask(mask) => hash_value.cast::<usize>() & mask,
+            Self::FastMod {
+                divisor,
+                magic,
+                shift,
+            } => {
+                // None of these operations wrap: t <= hash_value,
+                // t + ((hash_value - t) >> 1) <= hash_value, shift < 64,
+                // and q * divisor <= hash_value.
+                #[allow(clippy::as_conversions)]
+                let t = (u128::from(hash_value).wrapping_mul(u128::from(magic)) >> 64_u32) as u64;
+                let q = t
+                    .wrapping_add(hash_value.wrapping_sub(t) >> 1_u32)
+                    .wrapping_shr(shift);
+                hash_value
+                    .wrapping_sub(q.wrapping_mul(divisor))
+                    .cast::<usize>()
+            }
+        }
+    }
+}
+
 /// `MapInner` is the inner implementation of the `LockFreeCuckooHash`.
 pub struct MapInner<K, V> {
     // TODO: support customized hasher.
     /// `hash_builders` is used to hash the keys.
     hash_builders: [RandomState; 2],
     /// `tables` contains the key-value pairs.
-    tables: Vec<Vec<AtomicPtr<KVPair<K, V>>>>,
+    tables: [Box<[AtomicPtr<KVPair<K, V>>]>; 2],
+    /// `index_reducer` maps 64-bit hashes into `0..tables[0].len()` without hardware division.
+    index_reducer: TableIndexReducer,
     /// `size` is the number of inserted pairs of the hash map.
     size: AtomicUsize,
 
@@ -175,19 +253,18 @@ where
             Some(cap) => cap.overflow_div(2),
             None => capacity.overflow_div(2),
         };
-        let mut tables = Vec::with_capacity(2);
-
-        for _ in 0_u32..2 {
+        let make_table = || {
             let mut table = Vec::with_capacity(single_table_capacity);
-            for _ in 0..single_table_capacity {
-                table.push(AtomicPtr::null());
-            }
-            tables.push(table);
-        }
+            table.resize_with(single_table_capacity, AtomicPtr::null);
+            table.into_boxed_slice()
+        };
+        let tables = [make_table(), make_table()];
+        let index_reducer = TableIndexReducer::new(single_table_capacity);
 
         Self {
             hash_builders,
             tables,
+            index_reducer,
             size: AtomicUsize::new(0),
             next_copy_idx: AtomicUsize::new(0),
             copied_num: AtomicUsize::new(0),
@@ -206,13 +283,14 @@ where
     }
 
     /// `search` searches the value corresponding to the key.
+    #[inline]
     pub fn search<Q: ?Sized>(&self, key: &Q, guard: &'guard Guard) -> Option<&'guard KVPair<K, V>>
     where
         K: Borrow<Q>,
         Q: Hash + Eq,
     {
-        // TODO: the second hash value could be lazily evaluated.
-        let slot_idx = vec![self.get_index(0, key), self.get_index(1, key)];
+        let slot_idx0 = self.get_index(0, key);
+        let mut slot_idx1: Option<SlotIndex> = None;
         // Because other concurrent `insert` operations may relocate the key during
         // our `search` here, we may miss the key with one-round query.
         // For example, suppose the key is located in `table[1][hash1(key)]` at first:
@@ -231,18 +309,37 @@ where
         // The other technique to deal with it is a logic-clock based counter -- `relocation count`.
         // Each slot contains a counter that records the number of relocations at the slot.
         loop {
-            let mut counters = Vec::with_capacity(4);
-            for i in 0_usize..4 {
-                let (counter, entry, _) = self.get_entry(slot_idx[i.overflowing_rem(2).0], guard);
-                if let Some(pair) = entry {
-                    if key.eq(pair.key.borrow()) {
-                        return entry;
-                    }
+            let (c00, entry00) = self.get_search_entry(slot_idx0, guard);
+            if let Some(pair) = entry00 {
+                if key.eq(pair.key.borrow()) {
+                    return entry00;
                 }
-                counters.push(counter);
             }
+
+            let idx1 = *slot_idx1.get_or_insert_with(|| self.get_index(1, key));
+            let (c01, entry01) = self.get_search_entry(idx1, guard);
+            if let Some(pair) = entry01 {
+                if key.eq(pair.key.borrow()) {
+                    return entry01;
+                }
+            }
+
+            let (c10, entry10) = self.get_search_entry(slot_idx0, guard);
+            if let Some(pair) = entry10 {
+                if key.eq(pair.key.borrow()) {
+                    return entry10;
+                }
+            }
+
+            let (c11, entry11) = self.get_search_entry(idx1, guard);
+            if let Some(pair) = entry11 {
+                if key.eq(pair.key.borrow()) {
+                    return entry11;
+                }
+            }
+
             // Check the counter.
-            if Self::check_counter(counters[0], counters[1], counters[2], counters[3]) {
+            if Self::check_counter(c00, c01, c10, c11) {
                 continue;
             }
             break;
@@ -1162,12 +1259,13 @@ where
     }
 
     /// `slot_state` returns the state of the slot.
+    #[inline]
     fn slot_state(slot: SharedPtr<'guard, KVPair<K, V>>) -> SlotState {
-        let (_, _, lower_u2) = slot.decompose();
-        SlotState::from_u8(lower_u2)
+        SlotState::from_u8(slot.lower_u2())
     }
 
     /// `slot_is_empty` checks if the slot is a null pointer.
+    #[inline]
     fn slot_is_empty(slot: SharedPtr<'guard, KVPair<K, V>>) -> bool {
         let raw = slot.as_raw();
         raw.is_null()
@@ -1177,6 +1275,7 @@ where
     /// 1. the relocation count
     /// 2. the key value pair
     /// 3. the state of the slot
+    #[inline]
     fn unwrap_slot(
         slot: SharedPtr<'guard, KVPair<K, V>>,
     ) -> (u8, Option<&'guard KVPair<K, V>>, SlotState) {
@@ -1186,6 +1285,7 @@ where
     }
 
     /// `set_rlcount` sets the relocation count of a slot.
+    #[inline]
     fn set_rlcount(
         slot: SharedPtr<'guard, KVPair<K, V>>,
         rlcount: u8,
@@ -1195,12 +1295,25 @@ where
     }
 
     /// `get_rlcount` returns the relocation count of a slot.
+    #[inline]
     fn get_rlcount(slot: SharedPtr<'guard, KVPair<K, V>>) -> u8 {
-        let (rlcount, _, _) = slot.decompose();
-        rlcount
+        slot.higher_u8()
+    }
+
+    /// `get_search_entry` atomically loads a slot and extracts only the relocation
+    /// counter and key-value reference used by `search`.
+    #[inline]
+    fn get_search_entry(
+        &self,
+        slot_idx: SlotIndex,
+        guard: &'guard Guard,
+    ) -> (u8, Option<&'guard KVPair<K, V>>) {
+        let slot = self.get_slot(slot_idx, guard);
+        unsafe { (slot.higher_u8(), slot.as_raw().as_ref()) }
     }
 
     /// `get_entry` atomically loads the slot and unwrap it.
+    #[inline]
     fn get_entry(
         &self,
         slot_idx: SlotIndex,
@@ -1211,6 +1324,7 @@ where
     }
 
     /// `get_slot` atomically loads the slot.
+    #[inline]
     fn get_slot(
         &self,
         slot_idx: SlotIndex,
@@ -1220,13 +1334,11 @@ where
     }
 
     /// `get_index` hashes the key and return the slot index.
+    #[inline]
     fn get_index<Q: Hash + ?Sized>(&self, tbl_idx: usize, key: &Q) -> SlotIndex {
         let mut hasher = self.hash_builders[tbl_idx].build_hasher();
         key.hash(&mut hasher);
-        let hash_value = hasher.finish().cast::<usize>();
-        // The conversion from u64 to usize will never fail in a 64-bit env.
-        // self.tables[0].len() is always non-zero, so the arithmetic is safe here.
-        let slot_idx = hash_value.overflowing_rem(self.tables[0].len()).0;
+        let slot_idx = self.index_reducer.reduce(hasher.finish());
         SlotIndex { tbl_idx, slot_idx }
     }
 
@@ -1241,6 +1353,379 @@ where
                     drop(slot.into_box());
                 });
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::all, clippy::restriction)]
+mod tests {
+    use super::{AtomicPtr, InsertType, KVPair, MapInner, SharedPtr, TableIndexReducer};
+    use crossbeam_epoch::pin;
+    use std::collections::hash_map::RandomState;
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn test_table_index_reducer_exact_pow2_and_nonpow2() {
+        let mut divisors: Vec<usize> = (1_usize..=257).collect();
+        for k in 0_u32..64 {
+            divisors.push(1_usize << k);
+        }
+        divisors.extend_from_slice(&[
+            50_000,
+            125_000,
+            500_000,
+            5_000_000,
+            (1_usize << 32) - 1,
+            (1_usize << 32) + 1,
+            (1_usize << 63) - 1,
+            (1_usize << 63) + 1,
+            usize::MAX - 1,
+            usize::MAX,
+        ]);
+
+        let mut x: u64 = 0x1357_9bdf_2468_ace1;
+        for &d in &divisors {
+            let red = TableIndexReducer::new(d);
+            let d64 = d as u64;
+            let edges = [
+                0_u64,
+                1,
+                2,
+                d64.saturating_sub(2),
+                d64.saturating_sub(1),
+                d64,
+                d64.saturating_add(1),
+                d64.saturating_mul(2).saturating_sub(1),
+                d64.saturating_mul(2),
+                u64::MAX / 2,
+                u64::MAX - 1,
+                u64::MAX,
+            ];
+            for &h in &edges {
+                assert_eq!(red.reduce(h), (h % d64) as usize, "d={} h={}", d, h);
+            }
+            for _ in 0..128 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                assert_eq!(red.reduce(x), (x % d64) as usize, "d={} h={}", d, x);
+            }
+        }
+    }
+
+    struct CountingKey {
+        id: u32,
+        hashes: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Eq for CountingKey {}
+
+    impl Hash for CountingKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.hashes.fetch_add(1, Ordering::SeqCst);
+            self.id.hash(state);
+        }
+    }
+
+    #[test]
+    fn test_search_lazy_second_hash_and_table_paths() {
+        let guard = pin();
+        let inner = MapInner::<CountingKey, u32>::with_capacity(
+            16,
+            [RandomState::new(), RandomState::new()],
+        );
+        let outer = AtomicPtr::null();
+
+        // Key inserted into empty table lands in table 0; searching it hashes only once.
+        let k0_count = Arc::new(AtomicUsize::new(0));
+        let k0 = CountingKey {
+            id: 1,
+            hashes: Arc::clone(&k0_count),
+        };
+        let kv0 = SharedPtr::from_box(Box::new(KVPair { key: k0, value: 10 }));
+        let _ = inner.insert(kv0, InsertType::InsertOrReplace, &outer, &guard);
+
+        let q0_count = Arc::new(AtomicUsize::new(0));
+        let q0 = CountingKey {
+            id: 1,
+            hashes: Arc::clone(&q0_count),
+        };
+        let found0 = inner
+            .search(&q0, &guard)
+            .expect("table-0 key must be found");
+        assert_eq!(found0.value, 10);
+        assert_eq!(
+            q0_count.load(Ordering::SeqCst),
+            1,
+            "table-0 hit should skip computing the second hash"
+        );
+
+        // Find a distinct key that collides with key 1 in table 0 so insert places it in table 1.
+        let slot0_of_k0 = inner.get_index(0, &q0).slot_idx;
+        let mut colliding_id = 2_u32;
+        loop {
+            let probe = CountingKey {
+                id: colliding_id,
+                hashes: Arc::new(AtomicUsize::new(0)),
+            };
+            if inner.get_index(0, &probe).slot_idx == slot0_of_k0 {
+                break;
+            }
+            colliding_id += 1;
+        }
+        let kv1 = SharedPtr::from_box(Box::new(KVPair {
+            key: CountingKey {
+                id: colliding_id,
+                hashes: Arc::new(AtomicUsize::new(0)),
+            },
+            value: 20,
+        }));
+        let _ = inner.insert(kv1, InsertType::InsertOrReplace, &outer, &guard);
+
+        // Searching the table-1 key computes hash0, misses table 0, lazily computes hash1, and hits.
+        let q1_count = Arc::new(AtomicUsize::new(0));
+        let q1 = CountingKey {
+            id: colliding_id,
+            hashes: Arc::clone(&q1_count),
+        };
+        let found1 = inner
+            .search(&q1, &guard)
+            .expect("table-1 key must be found");
+        assert_eq!(found1.value, 20);
+        assert_eq!(q1_count.load(Ordering::SeqCst), 2);
+
+        // Searching a missing key hashes once per table and returns None.
+        let qm_count = Arc::new(AtomicUsize::new(0));
+        let qm = CountingKey {
+            id: u32::MAX,
+            hashes: Arc::clone(&qm_count),
+        };
+        assert!(inner.search(&qm, &guard).is_none());
+        assert_eq!(qm_count.load(Ordering::SeqCst), 2);
+
+        inner.drop_entries(&guard);
+    }
+
+    #[test]
+    fn test_nonpow2_map_operations() {
+        let guard = pin();
+        for &cap in &[1_usize, 2, 3, 5, 6, 7, 10, 100, 250] {
+            let map = crate::LockFreeCuckooHash::<u32, u32>::with_capacity(cap);
+            for k in 0_u32..80 {
+                assert!(!map.insert(k, k * 3));
+            }
+            assert_eq!(map.size(), 80);
+            for k in 0_u32..80 {
+                assert_eq!(map.get(&k, &guard), Some(&(k * 3)));
+            }
+            assert_eq!(map.get(&999, &guard), None);
+            for k in 0_u32..40 {
+                assert_eq!(map.remove_with_guard(&k, &guard), Some(&(k * 3)));
+            }
+            assert_eq!(map.size(), 40);
+            for k in 0_u32..40 {
+                assert_eq!(map.get(&k, &guard), None);
+            }
+            for k in 40_u32..80 {
+                assert_eq!(map.get(&k, &guard), Some(&(k * 3)));
+            }
+        }
+    }
+
+    #[test]
+    fn test_search_second_round_hits_and_counter_retry() {
+        use std::cell::Cell;
+
+        struct TriggerKey {
+            id: u32,
+            calls: Cell<usize>,
+            on_eq: Box<dyn Fn(usize)>,
+        }
+
+        impl PartialEq for TriggerKey {
+            fn eq(&self, other: &Self) -> bool {
+                let c = self.calls.get() + 1;
+                self.calls.set(c);
+                (self.on_eq)(c);
+                self.id == other.id
+            }
+        }
+
+        impl Eq for TriggerKey {}
+
+        impl Hash for TriggerKey {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.id.hash(state);
+            }
+        }
+
+        let mk = |id: u32| TriggerKey {
+            id,
+            calls: Cell::new(0),
+            on_eq: Box::new(|_| {}),
+        };
+        let guard = pin();
+
+        // Case A: key arrives in table 0 during round 1's table-1 check -> found by entry10.
+        {
+            let inner = Arc::new(MapInner::<TriggerKey, u32>::with_capacity(
+                16,
+                [RandomState::new(), RandomState::new()],
+            ));
+            let idx0 = inner.get_index(0, &mk(100));
+            let idx1 = inner.get_index(1, &mk(100));
+            let decoy = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(999),
+                value: 1,
+            }));
+            assert!(inner.tables[1][idx1.slot_idx]
+                .compare_and_set(SharedPtr::null(), decoy, Ordering::SeqCst, &guard)
+                .is_ok());
+            let target = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(100),
+                value: 111,
+            }));
+            let inner_c = Arc::clone(&inner);
+            let query = TriggerKey {
+                id: 100,
+                calls: Cell::new(0),
+                on_eq: Box::new(move |c| {
+                    if c == 1 {
+                        let g = pin();
+                        let _ = inner_c.tables[0][idx0.slot_idx].compare_and_set(
+                            SharedPtr::null(),
+                            target,
+                            Ordering::SeqCst,
+                            &g,
+                        );
+                    }
+                }),
+            };
+            let found = inner.search(&query, &guard).expect("must hit entry10");
+            assert_eq!(found.value, 111);
+            inner.drop_entries(&guard);
+        }
+
+        // Case B: key arrives in table 1 during round 2's table-0 check -> found by entry11.
+        {
+            let inner = Arc::new(MapInner::<TriggerKey, u32>::with_capacity(
+                16,
+                [RandomState::new(), RandomState::new()],
+            ));
+            let idx0 = inner.get_index(0, &mk(200));
+            let idx1 = inner.get_index(1, &mk(200));
+            let decoy = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(888),
+                value: 2,
+            }));
+            assert!(inner.tables[0][idx0.slot_idx]
+                .compare_and_set(SharedPtr::null(), decoy, Ordering::SeqCst, &guard)
+                .is_ok());
+            let target = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(200),
+                value: 222,
+            }));
+            let inner_c = Arc::clone(&inner);
+            let query = TriggerKey {
+                id: 200,
+                calls: Cell::new(0),
+                on_eq: Box::new(move |c| {
+                    if c == 2 {
+                        let g = pin();
+                        let _ = inner_c.tables[1][idx1.slot_idx].compare_and_set(
+                            SharedPtr::null(),
+                            target,
+                            Ordering::SeqCst,
+                            &g,
+                        );
+                    }
+                }),
+            };
+            let found = inner.search(&query, &guard).expect("must hit entry11");
+            assert_eq!(found.value, 222);
+            inner.drop_entries(&guard);
+        }
+
+        // Case C: counter bumps between round 1 and round 2 force check_counter retry -> found on next loop.
+        {
+            let inner = Arc::new(MapInner::<TriggerKey, u32>::with_capacity(
+                16,
+                [RandomState::new(), RandomState::new()],
+            ));
+            let idx0 = inner.get_index(0, &mk(300));
+            let idx1 = inner.get_index(1, &mk(300));
+            let decoy0 = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(777),
+                value: 3,
+            }));
+            let decoy1 = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(778),
+                value: 4,
+            }));
+            assert!(inner.tables[0][idx0.slot_idx]
+                .compare_and_set(SharedPtr::null(), decoy0, Ordering::SeqCst, &guard)
+                .is_ok());
+            assert!(inner.tables[1][idx1.slot_idx]
+                .compare_and_set(SharedPtr::null(), decoy1, Ordering::SeqCst, &guard)
+                .is_ok());
+            let target = SharedPtr::from_box(Box::new(KVPair {
+                key: mk(300),
+                value: 333,
+            }));
+            let inner_c = Arc::clone(&inner);
+            let query = TriggerKey {
+                id: 300,
+                calls: Cell::new(0),
+                on_eq: Box::new(move |c| {
+                    let g = pin();
+                    if c == 1 {
+                        // After c00 = 0 is read in entry00, bump slot0 counter to 2.
+                        let s0 = inner_c.tables[0][idx0.slot_idx].load(Ordering::SeqCst, &g);
+                        let _ = inner_c.tables[0][idx0.slot_idx].compare_and_set(
+                            s0,
+                            s0.with_higher_u8(2),
+                            Ordering::SeqCst,
+                            &g,
+                        );
+                    } else if c == 2 {
+                        // After c01 = 0 is read in entry01, bump slot1 counter to 3.
+                        let s1 = inner_c.tables[1][idx1.slot_idx].load(Ordering::SeqCst, &g);
+                        let _ = inner_c.tables[1][idx1.slot_idx].compare_and_set(
+                            s1,
+                            s1.with_higher_u8(3),
+                            Ordering::SeqCst,
+                            &g,
+                        );
+                    } else if c == 3 {
+                        // After entry10 reads c10 = 2, place target in slot0 for the retry iteration.
+                        let s0 = inner_c.tables[0][idx0.slot_idx].load(Ordering::SeqCst, &g);
+                        if inner_c.tables[0][idx0.slot_idx]
+                            .compare_and_set(s0, target.with_higher_u8(2), Ordering::SeqCst, &g)
+                            .is_ok()
+                        {
+                            unsafe {
+                                g.defer_unchecked(move || {
+                                    drop(s0.into_box());
+                                });
+                            }
+                        }
+                    }
+                }),
+            };
+            let found = inner
+                .search(&query, &guard)
+                .expect("check_counter retry must find key on next loop");
+            assert_eq!(found.value, 333);
+            inner.drop_entries(&guard);
         }
     }
 }
